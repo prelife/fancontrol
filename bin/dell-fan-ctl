@@ -1,0 +1,506 @@
+#!/usr/bin/env bash
+#
+# dell-fan-ctl v1.2.0 - Dell PowerEdge (12G / iDRAC7) chassis fan control over
+#                       the local KCS IPMI System Interface.
+#
+#                       NO network. NO IP. NO credentials. NO pass-through.
+#
+#   transport:  ipmitool -I open      (LPC bus straight to the iDRAC)
+#
+# What v1.2.0 adds
+# ----------------
+#   smooth output  : continuous curve interpolation plus an asymmetric slew
+#                    limiter, so noise ramps up gently and decays very slowly
+#                    instead of stepping
+#   adaptive policy: iDRAC keeps the fans while the GPU is idle or merely warm;
+#                    this controller takes over only when the GPU is loaded AND
+#                    hot - the one condition iDRAC cannot observe, because it
+#                    has no thermal entry for third-party PCIe cards
+#   split sampling : nvidia-smi (~60 ms) every tick; the iDRAC SDR repository
+#                    walk (~1.3 s) cached, because that walk dominates cost
+#   hysteresis     : mode dead band, so the two owners cannot oscillate
+#
+# Measured on iDRAC7 over KCS
+#   sdr type temperature   1.3 - 1.7 s   full SDR repository walk
+#   raw fan write          0.11 s
+#   nvidia-smi query       0.06 s
+#   Get Sensor Reading     UNSUPPORTED (completion code 0xc7 at both valid
+#                          request lengths) - per-sensor cheap reads are not
+#                          available on this BMC, so the walk must be cached
+#
+# Failsafe direction is one-way: every failure path returns control to iDRAC
+# automatic (raw 0x30 0x30 0x01 0x01), the aggressive factory behaviour.
+#
+set -uo pipefail
+
+VERSION="1.2.0"
+
+: "${CONF:=/etc/default/dell-fan-ctl}"
+[ -r "$CONF" ] && . "$CONF"
+
+# --------------------------- configuration ---------------------------------
+TICK_SEC="${TICK_SEC:-5}"                  # control loop period
+SDR_TTL_SEC="${SDR_TTL_SEC:-15}"           # reuse cached iDRAC sensors this long
+MIN_PCT="${MIN_PCT:-30}"
+MAX_PCT="${MAX_PCT:-100}"
+
+# adaptive mode policy
+MODE_POLICY="${MODE_POLICY:-adaptive}"     # adaptive | always
+LOAD_ON_W="${LOAD_ON_W:-60}"               # GPU power counted as "under load"
+LOAD_OFF_W="${LOAD_OFF_W:-40}"
+LOAD_ON_SAMPLES="${LOAD_ON_SAMPLES:-2}"    # consecutive samples to confirm load
+LOAD_OFF_SAMPLES="${LOAD_OFF_SAMPLES:-3}"
+GPU_MANUAL_ABOVE="${GPU_MANUAL_ABOVE:-65}" # loaded AND gpu >= this -> take over
+GPU_MANUAL_BELOW="${GPU_MANUAL_BELOW:-55}" # hand back only below this (dead band)
+CPU_AUTO_ABOVE="${CPU_AUTO_ABOVE:-85}"     # CPU/exhaust this hot -> iDRAC owns it
+GPU_CRITICAL="${GPU_CRITICAL:-85}"         # -> full speed at once, bypass slew
+
+# continuous fan curve: "<temp_c:pct>" anchors, linearly interpolated
+CURVE="${CURVE:-55:30 65:45 72:60 80:80 88:100}"
+
+# slew limiter, percent per second - deliberately asymmetric
+RAMP_UP_PCT_PER_S="${RAMP_UP_PCT_PER_S:-1.5}"      # 30 -> 100% in ~47 s
+RAMP_DOWN_PCT_PER_S="${RAMP_DOWN_PCT_PER_S:-0.25}" # 100 -> 30% in ~4.7 min
+# Slew advances once per tick, NOT per write. Measuring the window from the last
+# write would let every deadband-suppressed tick inflate it, so the next move
+# would be larger - which is the opposite of smoothing.
+SLEW_DT_SEC="${SLEW_DT_SEC:-$TICK_SEC}"
+APPLY_DEADBAND_PCT="${APPLY_DEADBAND_PCT:-1}"      # ignore smaller changes
+REASSERT_SEC="${REASSERT_SEC:-120}"                # re-proclaim to the BMC
+
+EMA_ALPHA="${EMA_ALPHA:-0.4}"              # GPU temperature smoothing, 0..1
+FAILS_ALLOWED="${FAILS_ALLOWED:-2}"
+USE_GPU="${USE_GPU:-1}"
+IPMI_TIMEOUT="${IPMI_TIMEOUT:-20}"
+STATE="${STATE:-/run/dell-fan-ctl}"
+LOCK="${LOCK:-/run/lock/dell-fan-ctl}"
+ALLOW_NON_DELL="${ALLOW_NON_DELL:-0}"
+
+# legacy names still honoured by the config file
+GPU_AUTO_ABOVE="${GPU_AUTO_ABOVE:-$GPU_CRITICAL}"
+AUTO_ABOVE="${AUTO_ABOVE:-$CPU_AUTO_ABOVE}"
+HIGH_POWER_W="${HIGH_POWER_W:-100}"
+MIN_RAMP_PCT="${MIN_RAMP_PCT:-55}"
+
+log() { echo "$(date '+%F %T') $*"; logger -t dell-fan-ctl -- "$*" 2>/dev/null || true; }
+die() { log "FATAL $*"; exit 1; }
+
+# --------------------------- IPMI primitives -------------------------------
+ipmi()        { timeout "$IPMI_TIMEOUT" ipmitool -I open "$@" 2>&1; }
+bmc_auto()    { timeout "$IPMI_TIMEOUT" ipmitool -I open raw 0x30 0x30 0x01 0x01 >/dev/null 2>&1; }
+bmc_manual()  { timeout "$IPMI_TIMEOUT" ipmitool -I open raw 0x30 0x30 0x01 0x00 >/dev/null 2>&1; }
+bmc_speed()   { timeout "$IPMI_TIMEOUT" ipmitool -I open raw 0x30 0x30 0x02 0xff "$(printf '0x%02x' "$1")" >/dev/null 2>&1; }
+
+ensure_ipmi() {
+  [ -e /dev/ipmi0 ] && return 0
+  modprobe ipmi_msghandler 2>/dev/null || true
+  modprobe ipmi_devintf     2>/dev/null || true
+  modprobe ipmi_si          2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/ipmi0 ] && return 0; sleep 1; done
+  return 1
+}
+
+# raw 0x30 commands are Dell-private
+assert_dell() {
+  [ "$ALLOW_NON_DELL" = "1" ] && return 0
+  local vend=""
+  if [ -r /sys/class/dmi/id/sys_vendor ]; then
+    vend=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)
+  elif command -v dmidecode >/dev/null 2>&1; then
+    vend=$(dmidecode -s system-vendor 2>/dev/null | tail -1)
+  fi
+  [ -z "$vend" ] && return 0
+  case "$vend" in
+    *[Dd]ell*) return 0 ;;
+    *) log "REFUSING: system vendor is '$vend', not Dell (ALLOW_NON_DELL=1 to override)"; return 1 ;;
+  esac
+}
+
+# --------------------------- sensing ---------------------------------------
+# GPU temperature and power. Cheap (~60 ms), no BMC traffic, every tick.
+# Sets GPU_T (integer C, smoothed) and GPU_W (integer W).
+GPU_T=0
+GPU_W=0
+GPU_T_EMA=0
+read_gpu() {
+  [ "$USE_GPU" = "1" ] || return 1
+  command -v nvidia-smi >/dev/null 2>&1 || return 1
+  local line raw
+  raw=$(timeout 10 nvidia-smi --query-gpu=temperature.gpu,power.draw \
+              --format=csv,noheader,nounits 2>/dev/null) || return 1
+  # hottest GPU if there is more than one
+  line=$(printf '%s\n' "$raw" | awk -F', *' '
+    { t=$1; p=$2; gsub(/[^0-9.]/,"",t); gsub(/[^0-9.]/,"",p)
+      if (t=="" || t+0<=0) next; print t+0, p+0 }' | sort -n | tail -1)
+  [ -z "$line" ] && return 1
+  local t=${line%% *} w=${line##* }
+  GPU_T_EMA=$(awk -v o="$GPU_T_EMA" -v n="$t" -v a="$EMA_ALPHA" \
+                'BEGIN{ if (o+0<=0) print n+0; else printf "%.2f", o*(1-a)+n*a }')
+  GPU_T=${GPU_T_EMA%.*}
+  GPU_W=${w%.*}
+  GPU_T=${GPU_T:-0}; GPU_W=${GPU_W:-0}
+  return 0
+}
+
+# iDRAC sensors. ~1.3 s per SDR repository walk, so results are cached.
+SDR_AT=0
+SDR_CPU=0
+SDR_EXH=0
+sdr_refresh() {
+  local out cpu exh
+  out=$(ipmi sdr type temperature)
+  [ -z "$out" ] && return 1
+  cpu=$(printf '%s\n' "$out" | awk -F'|' '
+    { n=$1; v=$5; gsub(/[^0-9]/,"",v); if (v=="") next
+      if (n ~ /[Ii]nlet/) next; if (n ~ /[Ee]xhaust/) next; print v+0 }' | sort -n | tail -1)
+  exh=$(printf '%s\n' "$out" | awk -F'|' '
+    { n=$1; v=$5; gsub(/[^0-9]/,"",v); if (v=="") next
+      if (n ~ /[Ee]xhaust/) { print v+0; exit } }')
+  [ -z "$cpu" ] && [ -z "$exh" ] && return 1
+  SDR_CPU=${cpu:-0}; SDR_EXH=${exh:-0}; SDR_AT=$(date +%s)
+  return 0
+}
+
+# --------------------------- pure decision functions -----------------------
+# Continuous fan percentage: linear interpolation across the CURVE anchors.
+curve_at() {
+  awk -v t="${1:-0}" -v curve="$CURVE" -v lo="$MIN_PCT" -v hi="$MAX_PCT" '
+    BEGIN{
+      n = split(curve, a, " ")
+      if (n < 1) { print lo; exit }
+      for (i = 1; i <= n; i++) { split(a[i], p, ":"); T[i] = p[1]+0; P[i] = p[2]+0 }
+      if (t <= T[1])      v = P[1]
+      else if (t >= T[n]) v = P[n]
+      else { v = P[n]
+             for (i = 2; i <= n; i++) if (t <= T[i]) {
+               span = T[i] - T[i-1]
+               v = (span > 0) ? P[i-1] + (P[i]-P[i-1]) * (t - T[i-1]) / span : P[i]
+               break } }
+      v = int(v + 0.5); if (v < lo) v = lo; if (v > hi) v = hi
+      print v
+    }'
+}
+
+# Which owner should hold the fans.
+#   unloaded                      -> auto   (iDRAC handles CPUs competently)
+#   loaded and cool               -> auto
+#   loaded and at/above ABOVE     -> manual
+#   already manual                -> stay until below the dead band AND unloaded
+decide_mode() {
+  local w="${1:-0}" t="${2:-0}" cur="${3:-auto}"
+  if [ "$MODE_POLICY" != "adaptive" ]; then echo manual; return; fi
+  if [ "$cur" = "manual" ]; then
+    if [ "$t" -lt "$GPU_MANUAL_BELOW" ] && [ "$w" -lt "$LOAD_OFF_W" ]; then echo auto; else echo manual; fi
+  else
+    if [ "$w" -ge "$LOAD_ON_W" ] && [ "$t" -ge "$GPU_MANUAL_ABOVE" ]; then echo manual; else echo auto; fi
+  fi
+}
+
+# Asymmetric slew: quick to protect, slow to quieten.
+# $1 current  $2 target  $3 elapsed_s  $4 emergency(0|1)
+slew_to() {
+  awk -v cur="$1" -v tgt="$2" -v dt="$3" -v up="$RAMP_UP_PCT_PER_S" \
+      -v dn="$RAMP_DOWN_PCT_PER_S" -v em="${4:-0}" -v lo="$MIN_PCT" -v hi="$MAX_PCT" '
+    BEGIN{
+      if (em == 1) { if (tgt > cur) print tgt; else print cur; exit }
+      d = tgt - cur
+      # rise: round up, so protection is never delayed by rounding
+      # fall: round down, so the decay rate is a ceiling, not a suggestion
+      if (d > 0) { m = int(up*dt + 0.9999); if (d >  m) d =  m }
+      else       { m = int(dn*dt);          if (-d > m) d = -m }
+      v = cur + d; if (v < lo) v = lo; if (v > hi) v = hi
+      print int(v + 0.5)
+    }'
+}
+
+watchdog_ping() { command -v systemd-notify >/dev/null 2>&1 && systemd-notify WATCHDOG=1 2>/dev/null || true; }
+
+# --------------------------- actuation -------------------------------------
+APPLIED_MODE="unknown"
+APPLIED_PCT=0
+FAILS=0
+LAST_WRITE_AT=0
+LAST_AUTO_LOG_AT=0
+LOAD_ON_CNT=0
+LOAD_OFF_CNT=0
+HEARTBEAT_SEC="${HEARTBEAT_SEC:-600}"
+
+release_to_auto() {
+  local quiet="${1:-}"
+  bmc_auto || log "ERROR release to iDRAC automatic failed"
+  APPLIED_MODE="auto"; APPLIED_PCT=0; LAST_WRITE_AT=$(date +%s)
+  echo auto > "$STATE" 2>/dev/null || true
+  [ "$quiet" = "quiet" ] || log "fans -> iDRAC AUTOMATIC"
+}
+
+apply_manual() {
+  local pct="$1"
+  [[ "$pct" =~ ^[0-9]+$ ]] || { log "ERROR apply_manual: '$pct' is not a number"; return 1; }
+  (( pct < MIN_PCT )) && pct=$MIN_PCT
+  (( pct > MAX_PCT )) && pct=$MAX_PCT
+  if [ "$APPLIED_MODE" != "manual" ]; then
+    bmc_manual || { log "ERROR taking manual control failed"; return 1; }
+    APPLIED_MODE="manual"
+    log "fans -> SERVICE (manual) mode"
+  fi
+  if [ "$pct" != "$APPLIED_PCT" ]; then
+    bmc_speed "$pct" || { log "ERROR setting fan speed to ${pct}% failed"; return 1; }
+    LAST_WRITE_AT=$(date +%s)
+    if [ "$APPLIED_PCT" -gt 0 ]; then log "fans ${APPLIED_PCT}% -> ${pct}%"
+    else log "fans -> MANUAL ${pct}%"; fi
+    APPLIED_PCT="$pct"
+    echo "manual:$pct" > "$STATE" 2>/dev/null || true
+  else
+    # iDRAC may reclaim control after firmware or PCIe events; re-proclaim
+    local now; now=$(date +%s)
+    if [ $(( now - LAST_WRITE_AT )) -ge "$REASSERT_SEC" ]; then
+      bmc_speed "$pct" || true; LAST_WRITE_AT=$now
+    fi
+  fi
+  return 0
+}
+
+# --------------------------- one control tick ------------------------------
+tick() {
+  local now= hottest= target= floor= want_mode= emergency=0 diff newpct
+
+  now=$(date +%s)
+
+  # cheap path: GPU every tick
+  if ! read_gpu && [ "$USE_GPU" = "1" ]; then GPU_T=0; GPU_W=0; fi
+
+  # expensive path: iDRAC sensors only when the cache is stale
+  if [ $(( now - SDR_AT )) -ge "$SDR_TTL_SEC" ]; then
+    if ! sdr_refresh; then
+      (( FAILS++ )); log "WARN iDRAC sensor read failed ($FAILS/$FAILS_ALLOWED)"
+      if (( FAILS >= FAILS_ALLOWED )); then release_to_auto; FAILS=0; fi
+      return 1
+    fi
+    FAILS=0
+  fi
+
+  # no GPU data at all: iDRAC's own CPU/exhaust control is strictly better
+  if [ "$USE_GPU" = "1" ] && [ "$GPU_T" -eq 0 ] && [ "$MODE_POLICY" = "adaptive" ]; then
+    [ "$APPLIED_MODE" != "auto" ] && release_to_auto
+    log "no GPU readings; leaving control with iDRAC"
+    return 0
+  fi
+
+  hottest=$GPU_T
+  (( SDR_CPU > hottest )) && hottest=$SDR_CPU
+  (( SDR_EXH > hottest )) && hottest=$SDR_EXH
+  if [ "$hottest" -le 0 ]; then (( FAILS++ )); return 1; fi
+
+  # CPUs and chassis exhaust are iDRAC's domain; it reacts to them properly
+  if (( SDR_CPU >= CPU_AUTO_ABOVE )) || (( SDR_EXH >= CPU_AUTO_ABOVE )); then
+    [ "$APPLIED_MODE" != "auto" ] && release_to_auto
+    log "cpu=$SDR_CPU exh=$SDR_EXH at/above ${CPU_AUTO_ABOVE}C -> iDRAC owns it"
+    return 0
+  fi
+
+  # debounce load state
+  if   (( GPU_W >= LOAD_ON_W  )); then (( LOAD_ON_CNT++ ));  LOAD_OFF_CNT=0
+  elif (( GPU_W <  LOAD_OFF_W )); then (( LOAD_OFF_CNT++ )); LOAD_ON_CNT=0
+  fi
+
+  if [ "$APPLIED_MODE" = "manual" ]; then
+    want_mode=$(decide_mode "$GPU_W" "$GPU_T" manual)
+  else
+    # only enter manual on sustained load AND heat
+    if (( LOAD_ON_CNT >= LOAD_ON_SAMPLES )) && (( GPU_T >= GPU_MANUAL_ABOVE )); then
+      want_mode=manual
+    else
+      want_mode=auto
+    fi
+  fi
+
+  if [ "$want_mode" = "auto" ]; then
+    if [ "$APPLIED_MODE" != "auto" ]; then
+      release_to_auto
+      log "idle/cool: gpu=${GPU_T}C ${GPU_W}W cpu=$SDR_CPU exh=$SDR_EXH -> automatic"
+    elif [ $(( now - LAST_WRITE_AT )) -ge "$REASSERT_SEC" ]; then
+      release_to_auto quiet
+    else
+      # heartbeat instead of per-tick spam
+      if [ $(( now - LAST_AUTO_LOG_AT )) -ge "$HEARTBEAT_SEC" ]; then
+        LAST_AUTO_LOG_AT=$now
+        log "idle/cool: gpu=${GPU_T}C ${GPU_W}W cpu=$SDR_CPU exh=$SDR_EXH -> automatic"
+      fi
+    fi
+    return 0
+  fi
+
+  # manual: continuous target, then floors, then slew toward it
+  (( GPU_T >= GPU_CRITICAL )) && emergency=1
+  target=$(curve_at "$hottest")
+  floor=$(curve_at "$SDR_EXH")
+  (( floor > target )) && target=$floor
+  if (( GPU_W >= HIGH_POWER_W )) && (( target < MIN_RAMP_PCT )); then
+    target=$MIN_RAMP_PCT
+  fi
+  (( emergency )) && target=$MAX_PCT
+
+  # When we do not know the current fan speed (fresh start, or taking over from
+  # iDRAC), go straight to the target; slewing from an unknown value is guesswork.
+  if [ "$APPLIED_PCT" -le 0 ]; then
+    apply_manual "$target" || return 1
+    log "load: gpu=${GPU_T}C ${GPU_W}W cpu=$SDR_CPU exh=$SDR_EXH hottest=$hottest target=$target applied=${target}% (initial)"
+    return 0
+  fi
+
+  newpct=$(slew_to "$APPLIED_PCT" "$target" "$SLEW_DT_SEC" "$emergency")
+
+  diff=$(( newpct - APPLIED_PCT )); (( diff < 0 )) && diff=$(( -diff ))
+  if [ "$APPLIED_PCT" -gt 0 ] && [ "$diff" -lt "$APPLY_DEADBAND_PCT" ] && [ "$emergency" = 0 ]; then
+    return 0
+  fi
+
+  apply_manual "$newpct" || return 1
+  log "load: gpu=${GPU_T}C ${GPU_W}W cpu=$SDR_CPU exh=$SDR_EXH hottest=$hottest target=$target applied=${newpct}%"
+  return 0
+}
+
+# --------------------------- self test (no hardware needed) ----------------
+selftest() {
+  local p=0 f=0 t v prev
+  ck() { if [ "$2" = "$3" ]; then printf '  PASS %-44s [%s]\n' "$1" "$3"; ((p++))
+         else printf '  FAIL %-44s expected [%s] got [%s]\n' "$1" "$2" "$3"; ((f++)); fi; }
+
+  echo "dell-fan-ctl $VERSION selftest (pure logic, no BMC)"
+  echo "--------------------------------------------------------"
+  echo "curve interpolation"
+  MIN_PCT=30; MAX_PCT=100; CURVE="55:30 65:45 72:60 80:80 88:100"
+  ck "at anchor 55"                      30 "$(curve_at 55)"
+  ck "midpoint 60 = 30 + 15*5/10"        38 "$(curve_at 60)"
+  ck "at anchor 65"                      45 "$(curve_at 65)"
+  ck "midpoint 76 = 60 + 20*4/8"         70 "$(curve_at 76)"
+  ck "below range clamps to MIN_PCT"     30 "$(curve_at 10)"
+  ck "above range clamps to MAX_PCT"    100 "$(curve_at 99)"
+  prev=-1; v=1
+  for t in $(seq 40 1 95); do x=$(curve_at "$t"); (( x < prev )) && v=0; prev=$x; done
+  ck "curve monotonic non-decreasing"     1 "$v"
+
+  echo "mode policy: idle / cool-load / hot-load"
+  ck "idle 10W 40C -> auto"            auto   "$(decide_mode 10 40 auto)"
+  ck "load 180W 60C -> auto"           auto   "$(decide_mode 180 60 auto)"
+  ck "load 180W 64C -> auto"           auto   "$(decide_mode 180 64 auto)"
+  ck "load 180W 65C -> manual"         manual "$(decide_mode 180 65 auto)"
+  ck "hot 70C but 20W -> auto"         auto   "$(decide_mode 20 70 auto)"
+  ck "manual holds at 60C loaded"      manual "$(decide_mode 180 60 manual)"
+  ck "manual holds at 56C loaded"      manual "$(decide_mode 180 56 manual)"
+  ck "manual holds 50C if still loaded" manual "$(decide_mode 180 50 manual)"
+  ck "leaves manual <55C and idle"     auto   "$(decide_mode 20 54 manual)"
+
+  echo "slew limiter (asymmetric)"
+  ck "rise 30->100 in 10s @1.5%/s"       45 "$(slew_to 30 100 10 0)"
+  ck "fall 100->30 in 10s @0.25%/s"      98 "$(slew_to 100 30 10 0)"
+  ck "rise slower than limit is exact"   35 "$(slew_to 30 35 10 0)"
+  ck "emergency jumps to target"        100 "$(slew_to 30 100 1 1)"
+  ck "emergency never reduces speed"     60 "$(slew_to 60 30 1 1)"
+  ck "clamped to MAX_PCT"               100 "$(slew_to 90 100 9999 0)"
+  ck "clamped to MIN_PCT"                30 "$(slew_to 60 10 9999 0)"
+  echo "--------------------------------------------------------"
+  echo " passed: $p   failed: $f"
+  [ "$f" = 0 ]
+}
+
+doctor() {
+  local rc=0
+  echo "dell-fan-ctl $VERSION doctor"
+  echo "------------------------------------------------"
+  printf '%-26s %s\n' "vendor/product" "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) / $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+  if command -v ipmitool >/dev/null 2>&1; then
+    printf '%-26s %s\n' "ipmitool" "$(ipmitool -V 2>&1)"
+  else printf '%-26s %s\n' "ipmitool" "MISSING"; rc=1; fi
+  printf '%-26s %s\n' "/dev/ipmi0" "$([ -e /dev/ipmi0 ] && echo present || echo ABSENT)"
+  [ -e /dev/ipmi0 ] || rc=1
+  printf '%-26s %s\n' "nvidia-smi" "$(command -v nvidia-smi >/dev/null 2>&1 && echo found || echo 'absent')"
+  printf '%-26s %s\n' "policy" "$MODE_POLICY: manual when GPU >=${GPU_MANUAL_ABOVE}C at >=${LOAD_ON_W}W"
+  printf '%-26s %s\n' "hand back" "GPU <${GPU_MANUAL_BELOW}C and <${LOAD_OFF_W}W"
+  echo "------------------------------------------------"
+  if [ -e /dev/ipmi0 ] && command -v ipmitool >/dev/null 2>&1; then
+    read_gpu; sdr_refresh
+    printf '%-26s %s\n' "GPU" "${GPU_T}C ${GPU_W}W"
+    printf '%-26s %s\n' "iDRAC cpu/exhaust" "${SDR_CPU}C / ${SDR_EXH}C"
+    printf '%-26s %s\n' "hottest" "$(printf '%s\n' "$GPU_T" "$SDR_CPU" "$SDR_EXH" | sort -n | tail -1)C"
+    ipmi sdr type fan | sed 's/^/  /'
+  else rc=1; fi
+  echo "------------------------------------------------"
+  echo "applied: $(cat "$STATE" 2>/dev/null || echo unknown)"
+  return $rc
+}
+
+usage() {
+  cat <<EOF
+dell-fan-ctl $VERSION - Dell 12G PowerEdge fan control over local KCS IPMI
+
+usage: dell-fan-ctl <command>
+
+  daemon    run the control loop (what systemd runs)
+  once      single tick (daemon must be stopped)
+  status    applied state, fan RPM, every temperature in use
+  doctor    read-only diagnostics
+  selftest  verify curve / mode / slew logic without a BMC
+  auto      release control to iDRAC automatic   <- the safe state
+  set N     force N percent (daemon must be stopped)
+  version   print version
+
+  Config: /etc/default/dell-fan-ctl   (override the path with CONF=...)
+  Logs:   journalctl -u dell-fan-ctl -f
+EOF
+}
+
+restore_state() {
+  local s; s=$(cat "$STATE" 2>/dev/null || true)
+  case "$s" in
+    manual:*) APPLIED_MODE=manual
+              APPLIED_PCT=${s#manual:}
+              [[ "$APPLIED_PCT" =~ ^[0-9]+$ ]] || APPLIED_PCT=0 ;;
+    auto)     APPLIED_MODE=auto; APPLIED_PCT=0 ;;
+    *)        APPLIED_MODE=unknown; APPLIED_PCT=0 ;;
+  esac
+}
+
+# --------------------------- entry points ----------------------------------
+case "${1:-daemon}" in
+  status)
+    echo "applied: $(cat "$STATE" 2>/dev/null || echo unknown)"
+    echo "policy : $MODE_POLICY - manual when GPU >= ${GPU_MANUAL_ABOVE}C at >= ${LOAD_ON_W}W,"
+    echo "         automatic below ${GPU_MANUAL_BELOW}C and ${LOAD_OFF_W}W"
+    ipmi sdr type fan
+    read_gpu; sdr_refresh
+    echo "GPU ${GPU_T}C ${GPU_W}W   iDRAC cpu=${SDR_CPU}C exhaust=${SDR_EXH}C"
+    ;;
+  doctor)   doctor; exit $? ;;
+  selftest) selftest; exit $? ;;
+  auto)
+    exec 9>"$LOCK"; flock -w 10 9 || log "WARN daemon holds the lock; it will re-assert its own setpoint"
+    release_to_auto ;;
+  set)
+    exec 9>"$LOCK"; flock -w 10 9 || die "daemon holds the lock - 'systemctl stop dell-fan-ctl' first"
+    pct="${2:?usage: dell-fan-ctl set <percent>}"
+    [[ "$pct" =~ ^[0-9]+$ ]] || die "set: '$pct' is not a number"
+    apply_manual "$pct" ;;
+  once)
+    exec 9>"$LOCK"; flock -w 10 9 || die "another instance holds $LOCK - 'systemctl stop dell-fan-ctl' first"
+    assert_dell || exit 1
+    restore_state
+    tick ;;
+  daemon)
+    trap 'log "stopping -> release to iDRAC automatic"; bmc_auto; echo auto > "$STATE" 2>/dev/null; exit 0' INT TERM EXIT
+    exec 9>"$LOCK"; flock -w 60 9 || die "another instance holds $LOCK"
+    assert_dell || { bmc_auto; exit 1; }
+    ensure_ipmi || { log "FATAL no /dev/ipmi0"; bmc_auto; exit 1; }
+    restore_state
+    LOAD_ON_CNT=0; LOAD_OFF_CNT=0
+    log "start v$VERSION: tick=${TICK_SEC}s sdr_ttl=${SDR_TTL_SEC}s policy=$MODE_POLICY curve='$CURVE' ramp ${RAMP_UP_PCT_PER_S}%/s up, ${RAMP_DOWN_PCT_PER_S}%/s down"
+    while :; do
+      watchdog_ping
+      tick
+      sleep "$TICK_SEC"
+    done
+    ;;
+  version|-v|--version) echo "dell-fan-ctl $VERSION" ;;
+  *) usage; exit 2 ;;
+esac

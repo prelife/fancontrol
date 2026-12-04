@@ -1,0 +1,37 @@
+[Unit]
+Description=Dell 12G PowerEdge fan control over local KCS IPMI (no network, no credentials)
+Documentation=file:/usr/local/bin/dell-fan-ctl
+
+# Deliberately NO network.target / network-online.target dependency.
+# KCS is the LPC bus between the host CPU and the iDRAC; it needs no network,
+# so thermal control survives the box moving networks, DHCP failing, a wrong
+# static IP, or both NICs being unplugged.
+#
+# Keep systemd's DEFAULT dependencies here. Do NOT add DefaultDependencies=no:
+# that silently drops Conflicts=shutdown.target, and then the service would not
+# stop on power-off, so ExecStopPost would not run and the fans could be left
+# pinned in manual mode across a reboot. That is the whole failsafe.
+After=basic.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dell-fan-ctl daemon
+
+# Belt and braces. Whatever happens to the process - clean stop, crash, SIGKILL,
+# watchdog timeout - the fans go back to iDRAC automatic, which is the
+# aggressive factory behaviour. A passive GPU can never be left without airflow.
+ExecStopPost=/usr/local/bin/dell-fan-ctl auto
+
+Restart=always
+RestartSec=10
+
+# If the loop wedges, systemd restarts us and ExecStopPost releases the fans.
+# Must be comfortably larger than POLL_SEC.
+WatchdogSec=180
+
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

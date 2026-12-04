@@ -1,0 +1,64 @@
+# /etc/default/dell-fan-ctl
+# Sourced by /usr/local/bin/dell-fan-ctl. After editing:
+#   systemctl restart dell-fan-ctl
+#   journalctl -u dell-fan-ctl -f
+#
+# Syntax: quote the value and keep a space before '#'. Writing FOO="8"# comment
+# makes bash run "# comment" as a command substitution.
+
+# --- loop timing ------------------------------------------------------------
+# Cost on iDRAC7 over KCS: nvidia-smi ~0.06 s, SDR repository walk ~1.3-1.7 s.
+# The walk dominates, so it is cached: TICK_SEC controls the loop, SDR_TTL_SEC
+# controls how often the expensive walk runs.
+#   5/15  -> BMC busy roughly 0.2 s per 5 s (~4% of the channel), recommended
+#   2/10  -> snappier, still under ~12%
+# Do not set TICK_SEC below 2 with a short SDR_TTL_SEC: the walk can then saturate
+# the KCS channel, making the iDRAC web UI and Redfish sluggish for everyone.
+TICK_SEC="5"
+SDR_TTL_SEC="15"
+
+# --- which owner holds the fans ---------------------------------------------
+# adaptive: iDRAC keeps control while the GPU is idle or merely warm, and this
+#           controller takes over only when the GPU is loaded AND hot. That is
+#           the one case iDRAC cannot see, since it has no thermal entry for
+#           third-party PCIe cards.
+# always:   this controller owns the fans continuously (v1.1 behaviour).
+MODE_POLICY="adaptive"
+GPU_MANUAL_ABOVE="65"   # take over when loaded and GPU at/above this
+GPU_MANUAL_BELOW="55"   # hand back only below this: dead band prevents flapping
+LOAD_ON_W="60"          # GPU power that counts as "under load"
+LOAD_OFF_W="40"
+LOAD_ON_SAMPLES="2"     # sustained samples before taking over
+LOAD_OFF_SAMPLES="3"
+
+# --- safety handoffs (always to iDRAC, never to a fixed speed) ---------------
+CPU_AUTO_ABOVE="85"     # CPU or exhaust this hot: iDRAC reacts better than we can
+GPU_CRITICAL="85"       # GPU this hot: full speed immediately, bypass the slew limiter
+
+# --- fan curve (manual mode) --------------------------------------------------
+# Continuous, linearly interpolated between anchors, so there are no speed
+# steps. First/last anchor values are the clamps. Kept monotonic.
+CURVE="55:30 65:45 72:60 80:80 88:100"
+
+# --- smoothing ---------------------------------------------------------------
+# Asymmetric on purpose: quick enough to protect, slow enough that the change
+# is inaudible. 1.5 %/s = 30->100% in about 47 s; 0.25 %/s = 100->30% in ~4.7 min.
+RAMP_UP_PCT_PER_S="1.5"
+RAMP_DOWN_PCT_PER_S="0.25"
+APPLY_DEADBAND_PCT="1"   # ignore requests smaller than this
+# Slew advances per tick, not per write (measuring from the last write would let
+# suppressed ticks inflate the window and make the next move larger).
+SLEW_DT_SEC="5"
+EMA_ALPHA="0.4"          # GPU temperature smoothing, 0..1 (lower = smoother/slower)
+REASSERT_SEC="120"       # re-proclaim the setpoint; iDRAC can reclaim control
+
+# --- limits -----------------------------------------------------------------
+MIN_PCT="30"             # hard floor; a passive 250 W card must never starve
+MAX_PCT="100"
+HIGH_POWER_W="100"       # while the GPU draws at least this, ...
+MIN_RAMP_PCT="55"        # ... never go below this
+
+# --- misc -------------------------------------------------------------------
+FAILS_ALLOWED="2"        # consecutive unreadable passes before releasing to iDRAC
+USE_GPU="1"              # 0 = ignore nvidia-smi (then iDRAC automatic is used)
+ALLOW_NON_DELL="0"       # raw netfn 0x30 is Dell-private
