@@ -391,6 +391,10 @@ selftest() {
   ck "manual holds at 56C loaded"      manual "$(decide_mode 180 56 manual)"
   ck "manual holds 50C if still loaded" manual "$(decide_mode 180 50 manual)"
   ck "leaves manual <55C and idle"     auto   "$(decide_mode 20 54 manual)"
+  # Hand-back is a conjunction, so a card idling above LOAD_OFF_W can never leave
+  # manual mode. Documented here because it is invisible in operation - see
+  # check_thresholds, which doctor runs to catch it.
+  ck "stuck manual: idle 48W >= OFF_W" manual "$(decide_mode 48 45 manual)"
 
   echo "slew limiter (asymmetric)"
   ck "rise 30->100 in 10s @1.5%/s"       45 "$(slew_to 30 100 10 0)"
@@ -403,6 +407,61 @@ selftest() {
   echo "--------------------------------------------------------"
   echo " passed: $p   failed: $f"
   [ "$f" = 0 ]
+}
+
+# --------------------------- threshold sanity -------------------------------
+# Handing the fans back needs the GPU cool AND drawing less than LOAD_OFF_W. A
+# card whose idle draw sits at or above that threshold can never satisfy the
+# second half, so after the first hot run the fans stay under this service for
+# good and iDRAC never gets them back. Nothing reports it: every individual
+# decision still looks correct, the mode simply never changes again.
+#
+# This checks the two ways that hand-back breaks - the band not existing at all
+# (which also makes the mode flap), or the installed card not being able to draw
+# below it.
+check_thresholds() {
+  local rc=0
+
+  if [ "$LOAD_OFF_W" -ge "$LOAD_ON_W" ]; then
+    printf '%-26s %s\n' "  WARN load band" \
+      "LOAD_OFF_W ($LOAD_OFF_W) is not below LOAD_ON_W ($LOAD_ON_W): no hysteresis, the mode will flap"
+    rc=1
+  fi
+
+  [ "$USE_GPU" = "1" ] || return $rc
+  command -v nvidia-smi >/dev/null 2>&1 || return $rc
+
+  # A loaded GPU tells us nothing about the idle figure, so refuse to guess
+  # rather than warn about a number that is not the idle draw.
+  read_gpu || return $rc
+  if [ "$GPU_T" -ge "$GPU_MANUAL_ABOVE" ]; then
+    printf '%-26s %s\n' "idle power" "skipped - GPU at ${GPU_T}C, re-run when it is idle"
+    return $rc
+  fi
+
+  # Lowest of five readings: a single sample can catch a burst, and the minimum
+  # is the figure the hand-back test has to beat.
+  local i w min=""
+  for i in 1 2 3 4 5; do
+    read_gpu || continue
+    w="$GPU_W"
+    if [ -z "$min" ] || [ "$w" -lt "$min" ]; then min="$w"; fi
+    [ "$i" = 5 ] || sleep 2
+  done
+  [ -n "$min" ] || return $rc
+
+  printf '%-26s %s\n' "idle power (min of 5)" "${min}W"
+  if [ "$min" -ge "$LOAD_OFF_W" ]; then
+    printf '%-26s %s\n' "  WARN hand-back" \
+      "idle draw ${min}W never falls below LOAD_OFF_W ($LOAD_OFF_W): fans stay here after the first hot run"
+    local suggest=$(( min + 8 ))
+    if [ "$suggest" -lt "$LOAD_ON_W" ]; then
+      printf '%-26s %s\n' "  suggest" "LOAD_OFF_W=\"$suggest\" in /etc/default/dell-fan-ctl"
+    else
+      printf '%-26s %s\n' "  suggest" "idle draw leaves no band under LOAD_ON_W ($LOAD_ON_W); raise both together"
+    fi
+  fi
+  return $rc
 }
 
 doctor() {
@@ -426,6 +485,8 @@ doctor() {
     printf '%-26s %s\n' "hottest" "$(printf '%s\n' "$GPU_T" "$SDR_CPU" "$SDR_EXH" | sort -n | tail -1)C"
     ipmi sdr type fan | sed 's/^/  /'
   else rc=1; fi
+  echo "------------------------------------------------"
+  check_thresholds || rc=1
   echo "------------------------------------------------"
   echo "applied: $(cat "$STATE" 2>/dev/null || echo unknown)"
   return $rc

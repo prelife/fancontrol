@@ -177,6 +177,15 @@ leave manual : GPU <  GPU_MANUAL_BELOW  AND power < LOAD_OFF_W
 
 Load is debounced both ways, so a one-tick power blip cannot change ownership.
 
+**`LOAD_OFF_W` has to clear the card's idle draw.** Plenty of passively-cooled
+cards sit well above the default 40 W while idle — a Tesla P40 measures 47–49 W.
+When idle draw never falls below `LOAD_OFF_W`, the hand-back half can never be
+met: the service keeps the fans after the first hot run, iDRAC never gets them
+back, and nothing reports it, because every individual decision still looks
+correct. `dell-fan-ctl doctor` samples the idle draw and warns — with a suggested
+value — when the threshold is unreachable, and flags `LOAD_OFF_W >= LOAD_ON_W`,
+which removes the hysteresis outright.
+
 CPUs are covered: control input is `max(CPU1, CPU2, exhaust, GPU)`, and
 `CPU_AUTO_ABOVE` (85 °C) is at or before the point where an E5-2600 v1/v2 asserts
 PROCHOT (~85–90 °C, Tjmax ~95–96 °C). CPUs also self-protect — worst case is
