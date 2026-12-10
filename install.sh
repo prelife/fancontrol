@@ -138,7 +138,11 @@ if pgrep -af ipmitool 2>/dev/null | grep -q 'raw 0x30 0x30'; then
   pgrep -af ipmitool | grep '0x30 0x30' | sed 's/^/         /'
   found_other=1
 fi
-OTHER_CRON=$(grep -rl '0x30 0x30' /etc/cron.d /etc/crontab /var/spool/cron 2>/dev/null | head -3)
+# No match is the normal case, and grep exits 1 on no match. Under pipefail that
+# makes the pipeline fail, the assignment inherit the failure, and set -e abort the
+# installer here - after the KCS round-trip, before anything is installed. Keep the
+# `|| true`; without it a clean box installs nothing and reports no error.
+OTHER_CRON=$(grep -rl '0x30 0x30' /etc/cron.d /etc/crontab /var/spool/cron 2>/dev/null | head -3 || true)
 if [ -n "$OTHER_CRON" ]; then
   warn "cron jobs issuing Dell fan commands:"
   echo "$OTHER_CRON" | sed 's/^/         /'
