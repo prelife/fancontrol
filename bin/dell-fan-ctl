@@ -393,8 +393,11 @@ selftest() {
   ck "leaves manual <55C and idle"     auto   "$(decide_mode 20 54 manual)"
   # Hand-back is a conjunction, so a card idling above LOAD_OFF_W can never leave
   # manual mode. Documented here because it is invisible in operation - see
-  # check_thresholds, which doctor runs to catch it.
-  ck "stuck manual: idle 48W >= OFF_W" manual "$(decide_mode 48 45 manual)"
+  # check_thresholds, which doctor runs to catch it. Both arguments are derived
+  # from the loaded config rather than hardcoded, so the assertion holds whatever
+  # the thresholds happen to be set to in /etc/default/dell-fan-ctl.
+  ck "stuck manual: idle >= LOAD_OFF_W" manual \
+     "$(decide_mode $((LOAD_OFF_W + 8)) $((GPU_MANUAL_BELOW - 10)) manual)"
 
   echo "slew limiter (asymmetric)"
   ck "rise 30->100 in 10s @1.5%/s"       45 "$(slew_to 30 100 10 0)"
